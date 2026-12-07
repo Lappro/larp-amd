@@ -10,7 +10,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   unreadable, incomplete or names another slot no longer replaces it, and older versions are kept
   until one is found (from gamingwithhomie/larp d522834 and 4a13f4b). A version that names another
   slot or cannot be read is no longer deleted when an older one is retired.
-- The `larp-hle` settings tests build again (missing imports).
 
 ### Added
 - Saves: a slot holding versions besides the one in use is reported at the top of the picture and
