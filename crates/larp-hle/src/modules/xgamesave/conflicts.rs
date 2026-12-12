@@ -104,7 +104,9 @@ static SAVES: Mutex<Option<PathBuf>> = Mutex::new(None);
 static APPLY: Once = Once::new();
 
 fn key(dir: &Path) -> String {
-    dir.to_string_lossy().to_lowercase()
+    // By component, so `/` and `\` separators name the same folder.
+    let parts: Vec<String> = dir.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    parts.join("/")
 }
 
 /// The title reads or writes the container in `dir` (under the saves lock).
@@ -132,6 +134,32 @@ pub enum Chosen {
     Now(u64),
     /// Written to this choices file, for the next start.
     NextStart(PathBuf),
+    /// Applied in part: this version is the slot's save now, but other
+    /// versions could not be set aside (why); keeping it is written to the
+    /// choices file, which sets them aside at the next start.
+    Partly { kept: u64, why: String },
+}
+
+/// Why a choice was not applied, or not all of it.
+#[derive(Debug, PartialEq, Eq)]
+struct NotApplied {
+    why: String,
+    /// Set when the choice took effect (this version is the slot's save) but
+    /// other versions are left: keeping it finishes the choice, with no
+    /// further version written.
+    kept: Option<u64>,
+}
+
+impl From<&str> for NotApplied {
+    fn from(why: &str) -> Self {
+        NotApplied { why: why.to_owned(), kept: None }
+    }
+}
+
+impl From<String> for NotApplied {
+    fn from(why: String) -> Self {
+        NotApplied { why, kept: None }
+    }
 }
 
 /// Records `choice` for conflict `index` of [`list`]: applied at once if the
@@ -160,7 +188,16 @@ fn choose_in(
         return Err("not a choice of this slot".into());
     }
     if let Some(choice) = choice.filter(|_| !touched(&conflict.dir)) {
-        apply(saves, &conflict.dir, conflict.in_use, choice)?;
+        if let Err(NotApplied { why, kept }) = apply(saves, &conflict.dir, conflict.in_use, choice) {
+            let Some(kept) = kept else { return Err(why) };
+            // The chosen save is in use; what is left is set aside at the next start.
+            tracing::warn!(slot = conflict.label(), ?choice, why, "game save: conflict choice applied in part");
+            conflict.choice = Some(Choice::Keep(kept));
+            conflict.in_use = Some(kept);
+            conflict.versions = versions(&conflict.dir).into_iter().map(|n| candidate(&conflict.dir, n)).collect();
+            write_choices(saves, found).map_err(|e| format!("{why}; {e}"))?;
+            return Ok(Chosen::Partly { kept, why });
+        }
         tracing::info!(slot = conflict.label(), ?choice, "game save: conflict choice applied at once");
         let using = in_use(&conflict.dir).map(|u| u.0);
         conflict.choice = Some(choice);
@@ -180,13 +217,31 @@ fn choose_in(
 /// before anything is read; then `root`'s conflicts are found and shown.
 pub(super) fn opened(saves: &Path) {
     *SAVES.lock().unwrap_or_else(|e| e.into_inner()) = Some(saves.to_owned());
-    APPLY.call_once(|| apply_choices(saves));
+    APPLY.call_once(|| {
+        let left = apply_choices(saves);
+        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = left;
+    });
+}
+
+/// Choices applied in part at this start: each slot's folder and the version
+/// now in use, kept in the choices file to finish at the next start.
+static LEFT: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+/// A conflict that a choice of the last run left: shown with that choice
+/// (keep the version it made the slot's save), which the next start finishes.
+fn with_left(mut conflict: Conflict, left: &[(PathBuf, u64)]) -> Conflict {
+    let kept = left.iter().find(|(dir, _)| key(dir) == key(&conflict.dir)).map(|(_, n)| *n);
+    if let Some(n) = kept.filter(|&n| conflict.in_use == Some(n)) {
+        conflict.choice = Some(Choice::Keep(n));
+    }
+    conflict
 }
 
 /// After the provider's containers are listed (and converted): finds the
 /// conflicts under `root` and tells the player of new ones.
 pub(super) fn scanned(root: &Path) {
-    let now = scan(root);
+    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let now: Vec<Conflict> = scan(root).into_iter().map(|c| with_left(c, &left)).collect();
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
     let before = found.len();
     for conflict in now {
@@ -368,9 +423,12 @@ fn parse_choice(line: &str) -> Option<(&str, Option<u64>, Choice)> {
 }
 
 /// Applies the choices file under `saves`, then removes it.
-fn apply_choices(saves: &Path) {
+fn apply_choices(saves: &Path) -> Vec<(PathBuf, u64)> {
     let path = saves.join(CHOICES);
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    // Choices that took effect but left versions: kept as "keep" for the next start.
+    let mut left = Vec::new();
+    let mut again = String::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Some((rel, was, choice)) = parse_choice(line) else {
             tracing::warn!(line, "game save: a line of the conflict choices not understood");
@@ -378,16 +436,28 @@ fn apply_choices(saves: &Path) {
         };
         let dir = saves.join(rel);
         match apply(saves, &dir, was, choice) {
-            Ok(()) => tracing::info!(slot = rel, ?choice, "game save: conflict choice applied"),
-            Err(why) => tracing::warn!(slot = rel, ?choice, why, "game save: conflict choice not applied"),
+            Ok(_) => tracing::info!(slot = rel, ?choice, "game save: conflict choice applied"),
+            Err(NotApplied { why, kept: Some(kept) }) => {
+                tracing::warn!(slot = rel, ?choice, kept, why, "game save: conflict choice applied in part; the rest at the next start");
+                again.push_str(&format!("{rel}\t{kept}\tkeep {kept}\n"));
+                left.push((dir, kept));
+            }
+            Err(NotApplied { why, kept: None }) => {
+                tracing::warn!(slot = rel, ?choice, why, "game save: conflict choice not applied")
+            }
         }
     }
-    if let Err(e) = std::fs::remove_file(&path) {
-        tracing::warn!(path = %path.display(), %e, "game save: conflict choices not removed");
+    let done = if again.is_empty() { std::fs::remove_file(&path) } else { std::fs::write(&path, again) };
+    if let Err(e) = done {
+        tracing::warn!(path = %path.display(), %e, "game save: conflict choices not updated");
     }
+    left
 }
 
-fn apply(saves: &Path, dir: &Path, was: Option<u64>, choice: Choice) -> Result<(), String> {
+/// Applies `choice` for the slot in `dir` if its version in use is still
+/// `was`: the version in use after it, or why not (and, if the choice took
+/// effect but versions are left, the version in use).
+fn apply(saves: &Path, dir: &Path, was: Option<u64>, choice: Choice) -> Result<u64, NotApplied> {
     let now = in_use(dir);
     if now.as_ref().map(|n| n.0) != was {
         return Err("the slot changed since the choice (saved again); offered again".into());
@@ -413,18 +483,55 @@ fn apply(saves: &Path, dir: &Path, was: Option<u64>, choice: Choice) -> Result<(
                 .enumerate()
                 .map(|(i, b)| (b.as_str(), Source::Kept(from.join(i.to_string()))))
                 .collect();
-            commit(dir, next, &slot, &display, &sources).map_err(|e| e.to_string())?;
+            // Every version but `n` goes aside before the commit: once `next` is committed, a read
+            // of the slot retires its older versions that name it (`current`), deleting them. `n`
+            // names another slot or none (an older complete version of this slot is retired
+            // already), so it waits safely until after the commit. A failure before the commit
+            // puts back what moved and leaves the slot as it was.
+            let mut moved = Vec::new();
+            for v in versions(dir).into_iter().filter(|&v| v != n) {
+                match set_aside(saves, dir, v) {
+                    Ok(target) => moved.push((v, target)),
+                    Err(e) => return Err(put_back(dir, &moved, format!("v{v} not set aside: {e}")).into()),
+                }
+            }
+            if let Err(e) = commit(dir, next, &slot, &display, &sources) {
+                return Err(put_back(dir, &moved, format!("v{next} not written: {e}")).into());
+            }
             next
         }
     };
-    for n in versions(dir).into_iter().filter(|&n| n != keep) {
-        set_aside(saves, dir, n).map_err(|e| format!("v{n} not set aside: {e}"))?;
+    // Every other version is tried, so one that cannot move does not hold back the rest.
+    let failed: Vec<String> = versions(dir)
+        .into_iter()
+        .filter(|&n| n != keep)
+        .filter_map(|n| set_aside(saves, dir, n).err().map(|e| format!("v{n} not set aside: {e}")))
+        .collect();
+    if failed.is_empty() {
+        Ok(keep)
+    } else {
+        Err(NotApplied { why: failed.join("; "), kept: Some(keep) })
     }
-    Ok(())
 }
 
-/// Moves version `n` of `dir` to the same place under `saves\set-aside`.
-fn set_aside(saves: &Path, dir: &Path, n: u64) -> std::io::Result<()> {
+/// Moves the versions in `moved` (number, place under set-aside) back into
+/// `dir` after a choice failed part-way: `why`, with any version that could
+/// not be put back and where it is.
+fn put_back(dir: &Path, moved: &[(u64, PathBuf)], why: String) -> String {
+    let stuck: Vec<String> = moved
+        .iter()
+        .filter_map(|(v, from)| {
+            let e = std::fs::rename(from, dir.join(format!("v{v}"))).err()?;
+            tracing::warn!(from = %from.display(), %e, "game save: a version set aside for a failed choice not put back");
+            Some(format!("v{v} is in {} ({e})", from.display()))
+        })
+        .collect();
+    if stuck.is_empty() { why } else { format!("{why}; {}", stuck.join("; ")) }
+}
+
+/// Moves version `n` of `dir` to the same place under `saves\set-aside`, and
+/// says where.
+fn set_aside(saves: &Path, dir: &Path, n: u64) -> std::io::Result<PathBuf> {
     let rel = dir.strip_prefix(saves).map_err(|_| std::io::Error::other("not under the saves folder"))?;
     let to = saves.join(ASIDE).join(rel);
     std::fs::create_dir_all(&to)?;
@@ -437,7 +544,7 @@ fn set_aside(saves: &Path, dir: &Path, n: u64) -> std::io::Result<()> {
     }
     std::fs::rename(dir.join(format!("v{n}")), &target)?;
     tracing::info!(from = %dir.join(format!("v{n}")).display(), to = %target.display(), "game save: version set aside");
-    Ok(())
+    Ok(target)
 }
 
 /// A time as the host's local date and time, `yyyy-mm-dd hh:mm`.
@@ -734,6 +841,100 @@ mod tests {
         // The game gets an error for the slot, not another slot's data.
         let c = Container { dir: dir.clone(), name: "test".into() };
         assert!(read(&c, None).is_err());
+    }
+
+    /// Makes setting any version aside fail: a file where the set-aside folder goes.
+    fn block_set_aside(saves: &Saves) {
+        std::fs::write(saves.0.join(ASIDE), b"").unwrap();
+    }
+
+    /// Holds a file of version `n` open: Windows does not rename a folder
+    /// while a file in it is open, so only that version cannot be set aside.
+    #[cfg(windows)]
+    fn hold(dir: &Path, n: u64) -> std::fs::File {
+        std::fs::File::open(dir.join(format!("v{n}")).join("0")).unwrap()
+    }
+
+    fn aside_count(saves: &Saves, dir: &Path) -> usize {
+        let aside = saves.0.join(ASIDE).join(dir.strip_prefix(&saves.0).unwrap());
+        std::fs::read_dir(aside).map_or(0, |d| d.count())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_choice_cut_short_at_startup_finishes_at_the_next_start() {
+        let saves = Saves::new("cut-short");
+        let dir = stray(&saves);
+        let mut found = scan(&saves.root());
+        found[0].choice = Some(Choice::Use(11));
+        write_choices(&saves.0, &found).unwrap();
+        let held = hold(&dir, 11);
+        let _ = apply_choices(&saves.0);
+
+        // The chosen save is the slot's and reads; the old one is set aside, not deleted.
+        assert_eq!(in_use(&dir).map(|u| u.0), Some(12));
+        assert_eq!(data(&dir), b"stray");
+        assert_eq!(versions(&dir), [12, 11]);
+        assert_eq!(aside_count(&saves, &dir), 1, "v1 set aside");
+        // At this start the slot is still offered, with v12 in use.
+        let shown = scan(&saves.root());
+        assert_eq!((shown.len(), shown[0].in_use), (1, Some(12)));
+        // The choice stays in the file as keeping v12.
+        let text = std::fs::read_to_string(saves.0.join(CHOICES)).expect("the choice is kept for the next start");
+        assert!(text.contains("\t12\tkeep 12"), "choices file: {text:?}");
+
+        // The next start, v11 movable again: finished, with no further version.
+        drop(held);
+        let _ = apply_choices(&saves.0);
+        assert_eq!(versions(&dir), [12]);
+        assert_eq!(data(&dir), b"stray");
+        assert_eq!(aside_count(&saves, &dir), 2);
+        assert!(!saves.0.join(CHOICES).exists());
+        assert!(scan(&saves.root()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_choice_cut_short_at_once_is_shown_and_finished_at_the_next_start() {
+        let saves = Saves::new("cut-short-now");
+        let dir = stray(&saves);
+        let mut found = scan(&saves.root());
+        let held = hold(&dir, 11);
+        match choose_in(&saves.0, &mut found, 0, Some(Choice::Use(11)), |_| false) {
+            Ok(Chosen::Partly { kept, why }) => {
+                assert_eq!(kept, 12);
+                assert!(why.contains("v11 not set aside"), "why: {why}");
+            }
+            other => panic!("expected the choice applied in part, got {other:?}"),
+        }
+        assert_eq!(data(&dir), b"stray");
+        assert_eq!((found[0].in_use, found[0].choice, found[0].done), (Some(12), Some(Choice::Keep(12)), None));
+        assert_eq!(found[0].choices(), [Choice::Keep(12), Choice::Use(11)], "still a conflict to finish");
+
+        // The next start, still held: the slot comes back with keeping v12 chosen.
+        let left = apply_choices(&saves.0);
+        assert_eq!(left, [(dir.clone(), 12)]);
+        assert_eq!(with_left(scan(&saves.root()).remove(0), &left).choice, Some(Choice::Keep(12)));
+        // A leftover naming a version not in use chooses nothing.
+        assert_eq!(with_left(scan(&saves.root()).remove(0), &[(dir.clone(), 11)]).choice, None);
+
+        drop(held);
+        assert_eq!(apply_choices(&saves.0), []);
+        assert_eq!(versions(&dir), [12]);
+        assert_eq!(data(&dir), b"stray");
+    }
+
+    #[test]
+    fn a_choice_that_fails_before_its_commit_changes_nothing() {
+        let saves = Saves::new("before-commit");
+        let dir = stray(&saves);
+        block_set_aside(&saves);
+        let err = apply(&saves.0, &dir, Some(1), Choice::Use(11)).unwrap_err();
+        assert!(err.why.contains("v1 not set aside"), "why: {}", err.why);
+        assert_eq!(err.kept, None, "the choice did not take effect");
+        // As before: v1 in use, v11 beside it, no new version.
+        assert_eq!(versions(&dir), [11, 1]);
+        assert_eq!(data(&dir), b"own");
     }
 
     #[test]
